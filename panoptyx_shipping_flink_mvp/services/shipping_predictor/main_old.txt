@@ -1,0 +1,262 @@
+"""Online predictor for Panoptyx Shipping.
+
+Consumes:  panoptyx.shipping.features_1m.v1
+Produces:  panoptyx.shipping.predictions.v1  (P10/P50/P90 + SLA miss prob)
+           panoptyx.shipping.actions.v1      (EXPEDITE/REROUTE/HOLD)
+
+If LightGBM models exist in MODEL_DIR, uses them; otherwise falls back to heuristics.
+"""
+
+import json
+import os
+import time
+from dataclasses import dataclass
+from typing import Any, Dict, Optional
+
+from services.common.serde import make_feature_deserializer
+import numpy as np
+import pandas as pd
+from confluent_kafka import Consumer, Producer
+
+try:
+    import lightgbm as lgb
+except Exception:
+    lgb = None  # type: ignore
+
+
+BOOTSTRAP = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "")
+API_KEY = os.getenv("KAFKA_API_KEY", "")
+API_SECRET = os.getenv("KAFKA_API_SECRET", "")
+
+feature_deser = make_feature_deserializer()
+
+TOPIC_FEATURES = os.getenv("TOPIC_FEATURES", "panoptyx.shipping.features_1m.v1")
+TOPIC_PRED = os.getenv("TOPIC_PREDICTIONS", "panoptyx.shipping.predictions.v1")
+TOPIC_ACTIONS = os.getenv("TOPIC_ACTIONS", "panoptyx.shipping.actions.v1")
+
+MODEL_DIR = os.getenv("MODEL_DIR", "models")
+V10 = os.getenv("VOLUME_MODEL_Q10", os.path.join(MODEL_DIR, "volume_q10.txt"))
+V50 = os.getenv("VOLUME_MODEL_Q50", os.path.join(MODEL_DIR, "volume_q50.txt"))
+V90 = os.getenv("VOLUME_MODEL_Q90", os.path.join(MODEL_DIR, "volume_q90.txt"))
+SLA = os.getenv("SLA_MODEL", os.path.join(MODEL_DIR, "sla_miss_classifier.txt"))
+
+# Guardrails / policy knobs
+SLA_RISK_EXPEDITE = float(os.getenv("SLA_RISK_EXPEDITE", "0.65"))
+PRESSURE_REROUTE = float(os.getenv("PRESSURE_REROUTE", "0.85"))
+MAX_ACTIONS_PER_KEY_PER_HOUR = int(os.getenv("MAX_ACTIONS_PER_KEY_PER_HOUR", "3"))
+
+MODEL_VERSION = os.getenv("MODEL_VERSION", "lgbm-v1")
+
+
+def _kafka_common_conf() -> Dict[str, str]:
+    if not BOOTSTRAP or not API_KEY or not API_SECRET:
+        raise RuntimeError("Missing Confluent Cloud config. Set KAFKA_BOOTSTRAP_SERVERS, KAFKA_API_KEY, KAFKA_API_SECRET.")
+    return {
+        "bootstrap.servers": BOOTSTRAP,
+        "security.protocol": "SASL_SSL",
+        "sasl.mechanisms": "PLAIN",
+        "sasl.username": API_KEY,
+        "sasl.password": API_SECRET,
+    }
+
+
+def _producer() -> Producer:
+    conf = _kafka_common_conf()
+    conf.update({"acks": "all", "enable.idempotence": True, "linger.ms": 5})
+    return Producer(conf)
+
+
+def _consumer(group_id: str) -> Consumer:
+    conf = _kafka_common_conf()
+    conf.update({"group.id": group_id, "auto.offset.reset": "earliest"})
+    return Consumer(conf)
+
+
+def _load_model(path: str):
+    if not lgb:
+        return None
+    if not os.path.exists(path):
+        return None
+    try:
+        return lgb.Booster(model_file=path)
+    except Exception:
+        return None
+
+
+def _features_to_row(feat: dict) -> pd.DataFrame:
+    lane = feat.get("lane_id", "L1")
+    region = feat.get("region", "US-NY")
+    window_end = feat.get("window_end")
+
+    hour = 12
+    dow = 2
+    try:
+        if window_end is not None:
+            ts = int(window_end) / 1000.0
+            import datetime as _dt
+
+            dt = _dt.datetime.utcfromtimestamp(ts)
+            hour = dt.hour
+            dow = dt.weekday()
+    except Exception:
+        pass
+
+    row = {
+        "lane_id": lane,
+        "region": region,
+        "hour": hour,
+        "dow": dow,
+        "units_1m": float(feat.get("units_1m", 0.0)),
+        "orders_1m": float(feat.get("orders_1m", 0.0)),
+        "carrier_capacity_1h": float(feat.get("carrier_capacity_1h", 0.0)),
+        "pressure_proxy": float(feat.get("pressure_proxy", 0.0)),
+        "eta_late_rate_1m": float(feat.get("eta_late_rate_1m", 0.0)),
+    }
+    df = pd.DataFrame([row])
+    df = pd.get_dummies(df, columns=["lane_id", "region"])
+    return df
+
+
+def _align_columns(df: pd.DataFrame, template_cols: list) -> pd.DataFrame:
+    for c in template_cols:
+        if c not in df.columns:
+            df[c] = 0
+    extra = [c for c in df.columns if c not in template_cols]
+    if extra:
+        df = df.drop(columns=extra)
+    return df[template_cols]
+
+
+@dataclass
+class Models:
+    v10: Any = None
+    v50: Any = None
+    v90: Any = None
+    sla: Any = None
+    cols: Optional[list] = None
+
+
+def _load_models() -> Models:
+    m = Models(v10=_load_model(V10), v50=_load_model(V50), v90=_load_model(V90), sla=_load_model(SLA))
+    for mm in [m.v50, m.v10, m.v90, m.sla]:
+        if mm is not None:
+            try:
+                m.cols = mm.feature_name()
+                break
+            except Exception:
+                pass
+    return m
+
+
+_action_counts = {}  # key -> [ts_ms...]
+
+
+def _allow_action(key: str, now_ms: int) -> bool:
+    window_ms = 3600 * 1000
+    hist = _action_counts.get(key, [])
+    hist = [t for t in hist if now_ms - t < window_ms]
+    if len(hist) >= MAX_ACTIONS_PER_KEY_PER_HOUR:
+        _action_counts[key] = hist
+        return False
+    hist.append(now_ms)
+    _action_counts[key] = hist
+    return True
+
+
+def _decide_action(feat: dict, sla_prob: float, pressure: float, now_ms: int) -> dict:
+    key = f"{feat.get('lane_id','')}|{feat.get('region','')}"
+    action = "HOLD"
+    reason = []
+    if sla_prob >= SLA_RISK_EXPEDITE:
+        action = "EXPEDITE"
+        reason.append("sla_risk_high")
+    elif pressure >= PRESSURE_REROUTE:
+        action = "REROUTE"
+        reason.append("capacity_pressure_high")
+    else:
+        reason.append("within_guardrails")
+
+    if action != "HOLD" and not _allow_action(key, now_ms):
+        action = "HOLD"
+        reason.append("rate_limited")
+    
+    print("ACTION:", action, "reason:", reason)
+
+    return {
+        "event_ts_ms": now_ms,
+        "lane_id": feat.get("lane_id"),
+        "region": feat.get("region"),
+        "window_end": feat.get("window_end"),
+        "action": action,
+        "reason_codes": reason,
+        "policy_version": "shipping-policy-v1",
+    }
+
+
+def main() -> None:
+    prod = _producer()
+    cons = _consumer("panoptyx-shipping-predictor")
+    cons.subscribe([TOPIC_FEATURES])
+
+    models = _load_models()
+    have_models = all([models.v10, models.v50, models.v90, models.sla, models.cols])
+
+    print(f"Shipping predictor running. models_loaded={have_models}.")
+    print(f"Reading {TOPIC_FEATURES} → writing {TOPIC_PRED} and {TOPIC_ACTIONS}")
+
+    while True:
+        msg = cons.poll(1.0)
+        if not msg:
+            continue
+        if msg.error():
+            continue
+
+        try:
+            feat = feature_deser(msg.value(), TOPIC_FEATURES)
+            now_ms = int(time.time() * 1000)
+
+            if have_models:
+                df = _features_to_row(feat)
+                df = _align_columns(df, models.cols)  # type: ignore
+                X = df.values
+                q10 = float(models.v10.predict(X)[0])  # type: ignore
+                q50 = float(models.v50.predict(X)[0])  # type: ignore
+                q90 = float(models.v90.predict(X)[0])  # type: ignore
+                sla_p = float(models.sla.predict(X)[0])  # type: ignore
+            else:
+                pressure = float(feat.get("pressure_proxy", 0.0))
+                base = float(feat.get("units_1m", 0.0)) * 60.0
+                spread = max(5.0, base * 0.15)
+                q50 = base
+                q10 = max(0.0, base - spread)
+                q90 = base + spread
+                sla_p = float(np.clip(0.05 + 0.6 * max(0, pressure - 0.6) + 0.4 * float(feat.get("eta_late_rate_1m", 0.0)), 0, 1))
+
+            pred = {
+                "event_ts_ms": now_ms,
+                "lane_id": feat.get("lane_id"),
+                "region": feat.get("region"),
+                "window_end": feat.get("window_end"),
+                "model_version": MODEL_VERSION,
+                "volume_next_60_q10": q10,
+                "volume_next_60_q50": q50,
+                "volume_next_60_q90": q90,
+                "sla_miss_prob_1h": sla_p,
+                "confidence": float(np.clip(1.0 - (q90 - q10) / max(1.0, q50 + 1e-6), 0, 1)),
+            }
+
+            key = f"{feat.get('lane_id','')}|{feat.get('region','')}"
+            prod.produce(TOPIC_PRED, key=key.encode("utf-8"), value=json.dumps(pred).encode("utf-8"))
+
+            pressure = float(feat.get("pressure_proxy", 0.0))
+            action = _decide_action(feat, sla_p, pressure, now_ms)
+            prod.produce(TOPIC_ACTIONS, key=key.encode("utf-8"), value=json.dumps(action).encode("utf-8"))
+
+            prod.poll(0)
+        except Exception as e:
+            print("PREDICTOR ERROR:", repr(e))
+            continue
+
+
+if __name__ == "__main__":
+    main()

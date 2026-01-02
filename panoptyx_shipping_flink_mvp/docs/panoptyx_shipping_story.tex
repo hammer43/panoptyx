@@ -1,0 +1,35 @@
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath, amssymb}
+\usepackage{microtype}
+
+\title{\textbf{Panoptyx Shipping: Omniprediction for Shipping Data in Motion}}
+\author{}
+\date{}
+
+\begin{document}
+\maketitle
+
+\section*{Inspiration}
+Shipping decisions have minute-scale value: volume surges, carrier capacity shifts, and fulfillment bottlenecks can turn into late deliveries long before a daily report updates.
+Panoptyx Shipping treats operations as a closed-loop streaming control problem: stream signals in, forecast the near future, and emit a guardrailed action immediately.
+
+\section*{What it does}
+Panoptyx Shipping runs two ``heads'' over a shared streaming feature state:
+\begin{itemize}
+  \item \textbf{Volume quantiles:} multi-horizon volume forecasts as P10/P50/P90.
+  \item \textbf{SLA-miss probability (capacity stockout):} probability that an order will miss its delivery SLA due to capacity/throughput constraints.
+\end{itemize}
+It publishes suggested operational actions (e.g., \texttt{EXPEDITE}, \texttt{REROUTE}, \texttt{HOLD}) with reason codes and guardrails.
+
+\section*{How we built it}
+Kafka topics ingest order and shipment events plus capacity snapshots. ksqlDB computes 1-minute lane-level features and a pressure proxy:
+\[
+\text{pressure}=\frac{\text{units\_1m}\times 60}{\text{carrier\_capacity\_1h}}.
+\]
+A LightGBM pipeline trains quantile regressors for volume and a calibrated classifier for SLA-miss probability (reported with Brier score and ECE). An online predictor consumes \texttt{features\_1m} and emits predictions and actions back into Kafka. An optional Gemini sidecar generates grounded explanations and supports a chat-style interface.
+
+\section*{What's next}
+Add richer features (carrier mix, weather, lane graph effects), conformal calibration for guaranteed interval coverage, and constrained online decisioning for routing/expedite policies.
+
+\end{document}

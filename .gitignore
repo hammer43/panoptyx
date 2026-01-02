@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.venv/
+venv/
+.env
+.env.*
+!.env.example
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Archives
+*.zip
+# Secrets / credentials
+panoptyx_shipping_flink_mvp/panoptyx-db12b7f8131d.json
+*.key.json
+.env
+.env.*
+!.env.example

@@ -1,0 +1,72 @@
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath, amssymb}
+\usepackage{hyperref}
+\usepackage{microtype}
+
+\title{\textbf{Panoptyx: Omniprediction for Data in Motion}}
+\author{}
+\date{}
+
+\begin{document}
+\maketitle
+
+\section*{Inspiration}
+Pricing is usually reactive: by the time a dashboard shows a spike, inventory has already tightened, competitors have already moved, and conversion has already shifted.
+Panoptyx was built around a simple idea: pricing should behave like a \emph{real-time control loop}---stream signals in, forecast what happens next, and emit a safe action immediately.
+
+\section*{What it does}
+Panoptyx is an \emph{omniprediction} layer over streaming commerce data. It:
+\begin{itemize}
+  \item ingests real-time events (clicks, orders, inventory updates, competitor prices),
+  \item builds a streaming feature state per $(\texttt{product\_id}, \texttt{region})$,
+  \item produces multi-horizon forecasts (e.g., 15m / 1h / 1d demand) and stockout risk,
+  \item emits a guardrailed price action: \texttt{RAISE / LOWER / HOLD} with confidence and reason codes,
+  \item closes the loop by ingesting applied changes (\texttt{price\_changes}) to observe downstream effects.
+\end{itemize}
+
+A demo-friendly pressure signal is:
+\[
+\text{pressure}(p,r,t)=\frac{\widehat{D}_{1h}(p,r,t)}{\text{on\_hand}(p,r,t)+\alpha\cdot \text{inbound}(p,r,t)}.
+\]
+
+\section*{How we built it}
+\begin{itemize}
+  \item \textbf{Confluent Cloud:} Kafka topics for events + Schema Registry for data contracts. Events are keyed by \texttt{product\_id|region} so joins remain partition-local.
+  \item \textbf{ksqlDB:} streaming feature engineering with event-time windows and latest-state tables (inventory and competitor deltas), emitting \texttt{features\_1m}.
+  \item \textbf{Vertex AI:} online prediction endpoint for low-latency inference; predictions include \texttt{model\_version} to enable safe comparisons and rollbacks.
+  \item \textbf{Policy + guardrails:} a small decision layer converts forecasts into actions with safety gates (confidence threshold, max change per hour, cooldown).
+  \item \textbf{LLM interface (optional sidecar):} a non-blocking explanation service calls Gemini on Vertex AI to generate short rationales for actions and exposes a chat-style interface for ``why'' and ``what-if'' questions.
+  \item \textbf{MCP hook:} a minimal JSON-RPC tool server exposes Panoptyx state as tools (latest action, latest features, top pressure), designed to plug into MCP-based agent workflows.
+\end{itemize}
+
+\section*{Challenges we ran into}
+\begin{itemize}
+  \item \textbf{Streaming semantics:} partitioning and keys matter; we enforced consistent keys across topics to avoid expensive shuffles.
+  \item \textbf{Time handling:} we standardized on \texttt{event\_ts\_ms} (epoch millis) for robust event-time windowing.
+  \item \textbf{Duplicate actions:} at-least-once delivery can replay messages, so actions are made idempotent via deterministic \texttt{action\_id}.
+  \item \textbf{Demo determinism:} we used a scenario-driven synthetic generator to ensure the ``pressure $\rightarrow$ action'' moment always appears live.
+\end{itemize}
+
+\section*{Accomplishments that we're proud of}
+\begin{itemize}
+  \item A true closed-loop streaming system: predictions and actions are first-class streams, not logs.
+  \item ``Production thinking'' in an MVP: guardrails, idempotency, versioned outputs, and auditable reason codes.
+  \item An LLM interface that adds explainability without slowing the critical decision path.
+\end{itemize}
+
+\section*{What we learned}
+\begin{itemize}
+  \item In real-time ML systems, the streaming feature layer is often the hardest and most valuable component.
+  \item Uncertainty (confidence / intervals) is what makes predictions actionable and safe.
+  \item Treating outputs as streams enables evaluation, monitoring, and closed-loop improvement.
+\end{itemize}
+
+\section*{What's next for Panoptyx}
+\begin{itemize}
+  \item Upgrade forecasting to fully probabilistic multi-horizon models (quantiles + calibration).
+  \item Add constrained online decisioning (e.g., contextual bandits) under the same guardrail framework.
+  \item Expand the MCP tool surface (e.g., ``simulate what-if'', ``explain last 5 minutes'', ``top movers'') for agentic workflows.
+\end{itemize}
+
+\end{document}

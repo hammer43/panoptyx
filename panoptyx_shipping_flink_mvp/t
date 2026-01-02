@@ -1,0 +1,56 @@
+# Confluent Cloud
+KAFKA_BOOTSTRAP_SERVERS=pkc-921jm.us-east-2.aws.confluent.cloud:9092
+KAFKA_API_KEY=G5YQ4G6PMQIDCJWU
+KAFKA_API_SECRET=cfltCTNJXpPby4mytFTQsto3dRN0qs+E1ABQ8+gLYOnYjGyZnY0oNixiaAvPyXwQ
+KAFKA_SECURITY_PROTOCOL=SASL_SSL
+KAFKA_SASL_MECHANISMS=PLAIN
+
+# Topic names
+TOPIC_CLICKS=panoptyx.clicks.v1
+TOPIC_ORDERS=panoptyx.orders.v1
+TOPIC_INVENTORY=panoptyx.inventory.v1
+TOPIC_COMPETITOR=panoptyx.competitor_prices.v1
+TOPIC_FEATURES=panoptyx.features_1m.v1
+TOPIC_PREDICTIONS=panoptyx.predictions.v1
+TOPIC_ACTIONS=panoptyx.price_actions.v1
+TOPIC_PRICE_CHANGES=panoptyx.price_changes.v1
+
+# Optional: Vertex AI (fill later)
+GCP_PROJECT=
+GCP_LOCATION=us-central1
+VERTEX_ENDPOINT_RESOURCE=projects/.../locations/.../endpoints/...
+
+LOG_LEVEL=INFO
+
+# Google Cloud / Vertex (Gemini) for LLM explanations
+# --- LLM (Gemini on Vertex AI) ---
+GCP_PROJECT_ID=your-gcp-project
+GCP_LOCATION=us-central1
+VERTEX_GEMINI_MODEL=gemini-1.5-flash-002
+
+# Optional: turn off real LLM calls (returns template explanations)
+LLM_ENABLED=false
+
+# --- Panoptyx Shipping topics ---
+TOPIC_ORDERS=panoptyx.shipping.orders.v1
+TOPIC_SHIPMENT_UPDATES=panoptyx.shipping.shipment_updates.v1
+TOPIC_CARRIER_CAPACITY=panoptyx.shipping.carrier_capacity.v1
+TOPIC_FC_CAPACITY=panoptyx.shipping.fc_capacity.v1
+
+TOPIC_FEATURES=panoptyx.shipping.features_1m.v1
+TOPIC_PREDICTIONS=panoptyx.shipping.predictions.v1
+TOPIC_ACTIONS=panoptyx.shipping.actions.v1
+TOPIC_ACTIONS_APPLIED=panoptyx.shipping.actions_applied.v1
+TOPIC_ACTION_EXPLANATIONS=panoptyx.shipping.action_explanations.v1
+
+# --- Model files (LightGBM) ---
+MODEL_DIR=models
+VOLUME_MODEL_Q10=models/volume_q10.txt
+VOLUME_MODEL_Q50=models/volume_q50.txt
+VOLUME_MODEL_Q90=models/volume_q90.txt
+SLA_MODEL=models/sla_miss_classifier.txt
+
+# Schema Registry (needed if Flink creates Avro features topic)
+SCHEMA_REGISTRY_URL=
+SCHEMA_REGISTRY_API_KEY=
+SCHEMA_REGISTRY_API_SECRET=
